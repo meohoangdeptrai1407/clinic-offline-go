@@ -75,11 +75,31 @@ func runSmokeTest(dbPath string) error {
 		BirthYear: 1990,
 		Address:   "phường Trảng Dài",
 		Symptoms:  "Ho nhẹ",
-		DrugsText: "Cefalexin (viên) x 15\nNolvadex 20 mg  (viên) x 10",
+		DrugsText: "Cefalexin (viên) x 15 Meloxicam (viên) x 10\nNolvadex 20 mg  (viên) x 10",
 		Protocol:  "Uống 5 ngày",
 	})
 	if err != nil {
 		return fmt.Errorf("create visit: %w", err)
+	}
+	// Verify auto-scaling into a new month folder/file (2026-05.json)
+	visitMayID, err := store.CreateVisit(VisitInput{
+		VisitDate: "2026-05-02",
+		Phone:     "0901234567",
+		FullName:  "Nguyễn Văn Kiểm Thử",
+		BirthYear: 1990,
+		Address:   "phường Trảng Dài",
+		Symptoms:  "Tái khám tháng 5",
+		DrugsText: "Panadol (viên) x 10",
+		Protocol:  "Không",
+	})
+	if err != nil {
+		return fmt.Errorf("create may visit: %w", err)
+	}
+	if _, err := os.Stat(filepath.Join(store.JSONBaseDir(), "2026", "2026-04.json")); err != nil {
+		return fmt.Errorf("missing 2026-04.json: %w", err)
+	}
+	if _, err := os.Stat(filepath.Join(store.JSONBaseDir(), "2026", "2026-05.json")); err != nil {
+		return fmt.Errorf("missing 2026-05.json: %w", err)
 	}
 
 	inserted, err := store.ImportDrugsBatch("2026-04-01", "Cefalexin (viên) x 100\nNolvadex 20 mg (viên) x 50")
@@ -88,15 +108,15 @@ func runSmokeTest(dbPath string) error {
 	}
 
 	monthReport, err := store.DrugPeriodReport("month", "2026-04")
-	if err != nil || len(monthReport) != 2 {
-		return fmt.Errorf("month report: len=%d err=%v", len(monthReport), err)
+	if err != nil || len(monthReport) != 3 {
+		return fmt.Errorf("month report: expected 3 meds (same-line + multiline), got %d (err=%v)", len(monthReport), err)
 	}
 	yearReport, err := store.DrugPeriodReport("year", "2026")
-	if err != nil || len(yearReport) != 2 {
-		return fmt.Errorf("year report: len=%d err=%v", len(yearReport), err)
+	if err != nil || len(yearReport) != 4 {
+		return fmt.Errorf("year report: expected 4 meds, got %d (err=%v)", len(yearReport), err)
 	}
 	rem, err := store.DrugRemainder("2026-04-01", "2026-04-30")
-	if err != nil || len(rem) != 2 {
+	if err != nil || len(rem) != 3 {
 		return fmt.Errorf("remainder: len=%d err=%v", len(rem), err)
 	}
 	for _, r := range rem {
@@ -109,19 +129,35 @@ func runSmokeTest(dbPath string) error {
 	}
 
 	page, err := store.ListVisits("kiem thu", "", "", 1, 50)
-	if err != nil || page.Total != 1 {
+	if err != nil || page.Total != 2 {
 		return fmt.Errorf("search Vietnamese without accents failed: total=%d err=%v", page.Total, err)
 	}
 
-	if err := store.DeleteVisit(visitID); err != nil {
-		return fmt.Errorf("delete visit: %w", err)
+	// Verify fresh DB auto-bootstrap from partitioned monthly JSONs!
+	storePath := store.dbPath
+	_ = store.Close()
+	_ = os.Remove(storePath)
+	_ = os.Remove(storePath + "-wal")
+	_ = os.Remove(storePath + "-shm")
+
+	store2, err := OpenStore(storePath)
+	if err != nil {
+		return fmt.Errorf("reopen bootstrap from JSON failed: %w", err)
 	}
-	backupPath, err := store.BackupDatabase()
+	defer store2.Close()
+	info2, _ := store2.SystemInfo()
+	if info2.VisitCount != 2 {
+		return fmt.Errorf("expected 2 visits auto-bootstrapped from monthly JSONs, got %d", info2.VisitCount)
+	}
+
+	_ = store2.DeleteVisit(visitID)
+	_ = store2.DeleteVisit(visitMayID)
+	backupPath, err := store2.BackupDatabase()
 	if err != nil {
 		return fmt.Errorf("backup failed: %w", err)
 	}
 
-	fmt.Printf("SMOKE_TEST_OK locations=%d medicines=%d backup=%s\n", len(locs), len(meds), backupPath)
+	fmt.Printf("SMOKE_TEST_OK locations=%d medicines=%d json_files=%d backup=%s\n", len(locs), len(meds), store2.CountJSONPartitionFiles(), backupPath)
 	return nil
 }
 
@@ -131,12 +167,39 @@ func main() {
 	noBrowser := flag.Bool("no-browser", false, "Do not auto-open browser window")
 	dbPathFlag := flag.String("db", "", "Optional custom SQLite database path")
 	smokeTest := flag.Bool("smoke-test", false, "Run automated verification on a fresh DB and exit")
+	importJSONFlag := flag.String("import-json", "", "Import flat JSON visits file into SQLite + monthly JSON partitions and exit")
+	importDrugImportsJSONFlag := flag.String("import-drug-imports-json", "", "Optional drug imports JSON file to import alongside --import-json")
 	flag.Parse()
 
 	if *smokeTest {
 		if err := runSmokeTest(*dbPathFlag); err != nil {
 			log.Fatalf("SMOKE TEST FAILED: %v", err)
 		}
+		return
+	}
+
+	if *importJSONFlag != "" {
+		store, err := OpenStore(*dbPathFlag)
+		if err != nil {
+			log.Fatalf("OpenStore failed: %v", err)
+		}
+		defer store.Close()
+		imp, skip, err := store.ImportVisitsFromJSONFile(*importJSONFlag)
+		if err != nil {
+			log.Fatalf("ImportVisitsFromJSONFile failed: %v", err)
+		}
+		impDrugs := 0
+		if *importDrugImportsJSONFlag != "" {
+			if _, statErr := os.Stat(*importDrugImportsJSONFlag); statErr == nil {
+				impDrugs, err = store.ImportDrugImportsFromJSONFile(*importDrugImportsJSONFlag)
+				if err != nil {
+					log.Fatalf("ImportDrugImportsFromJSONFile failed: %v", err)
+				}
+			}
+		}
+		info, _ := store.SystemInfo()
+		fmt.Printf("IMPORT_OK visits_imported=%d skipped=%d drug_imports=%d total_visits=%d total_patients=%d total_prescriptions=%d json_files=%d db=%s\n",
+			imp, skip, impDrugs, info.VisitCount, info.PatientCount, info.PrescriptionCount, info.JSONFileCount, info.DBPath)
 		return
 	}
 
@@ -407,6 +470,15 @@ func main() {
 			return
 		}
 		writeJSON(w, 200, map[string]string{"backup_path": path})
+	})
+
+	mux.HandleFunc("/api/sync_all_json", func(w http.ResponseWriter, r *http.Request) {
+		count, err := store.SyncAllJSON()
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]int{"files_written": count})
 	})
 
 	mux.HandleFunc("/api/system_info", func(w http.ResponseWriter, r *http.Request) {

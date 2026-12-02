@@ -99,6 +99,8 @@ type DrugBalance struct {
 type SystemInfo struct {
 	Engine            string `json:"engine"`
 	DBPath            string `json:"db_path"`
+	JSONDir           string `json:"json_dir"`
+	JSONFileCount     int    `json:"json_file_count"`
 	PatientCount      int64  `json:"patient_count"`
 	VisitCount        int64  `json:"visit_count"`
 	PrescriptionCount int64  `json:"prescription_count"`
@@ -106,7 +108,10 @@ type SystemInfo struct {
 }
 
 var multiSpaceRe = regexp.MustCompile(`\s+`)
-var drugLineRe = regexp.MustCompile(`(?i)^(.+?)\s+x\s*(\d+)`)
+// Global parser: matches BOTH multiline AND same-line space-separated drugs
+// e.g. "Cefalexin (viên) x 15 Meloxicam (viên) x 10 Panadol (viên) x 10"
+var drugGlobalRe = regexp.MustCompile(`(?i)([^\n]+?)\s+x\s*(\d+)(?:\s*(?:viên|vien|gói|goi|chai|cuộn|cuon|tuýp|tuyp|ống|ong|hộp|hop|lọ|lo|v)\b)?`)
+var leadingSepRe = regexp.MustCompile(`^[\s,;:\-\/\.\+]+`)
 
 func cleanSpaces(s string) string {
 	return strings.TrimSpace(multiSpaceRe.ReplaceAllString(s, " "))
@@ -160,16 +165,23 @@ func parseDrugLines(raw string) []ParsedDrug {
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.EqualFold(line, "Không") || strings.EqualFold(line, "K") {
+		if line == "" || strings.EqualFold(line, "Không") || strings.EqualFold(line, "Khong") || strings.EqualFold(line, "K") {
 			continue
 		}
-		m := drugLineRe.FindStringSubmatch(line)
-		if len(m) == 3 {
-			name := cleanSpaces(m[1])
-			qty, err := strconv.ParseInt(m[2], 10, 64)
-			if err == nil && name != "" && qty > 0 {
-				res = append(res, ParsedDrug{Name: name, Quantity: qty})
+		matches := drugGlobalRe.FindAllStringSubmatch(line, -1)
+		for _, m := range matches {
+			if len(m) < 3 {
+				continue
 			}
+			name := cleanSpaces(leadingSepRe.ReplaceAllString(m[1], ""))
+			qty, err := strconv.ParseInt(m[2], 10, 64)
+			if err != nil || qty <= 0 || name == "" {
+				continue
+			}
+			if strings.EqualFold(name, "Không") || strings.EqualFold(name, "Khong") || strings.EqualFold(name, "K") {
+				continue
+			}
+			res = append(res, ParsedDrug{Name: name, Quantity: qty})
 		}
 	}
 	return res
@@ -235,10 +247,15 @@ func OpenStore(customPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := s.bootstrapFromJSONIfEmpty(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
 func (s *Store) Close() error {
+	_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 	return s.db.Close()
 }
 
@@ -568,6 +585,8 @@ func (s *Store) CreateVisit(in VisitInput) (int64, error) {
 	if err = tx.Commit(); err != nil {
 		return 0, err
 	}
+	ym := parseDateToISO(in.VisitDate)[:7]
+	_ = s.SyncVisitMonthJSON(ym)
 	return visitID, nil
 }
 
@@ -633,6 +652,7 @@ func (s *Store) createVisitTx(tx *sql.Tx, in VisitInput) (int64, error) {
 }
 
 func (s *Store) UpdateVisit(id int64, in VisitInput) error {
+	oldYM := s.getVisitYearMonth(id)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -690,10 +710,18 @@ func (s *Store) UpdateVisit(id int64, in VisitInput) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	_ = s.SyncVisitMonthJSON(ym)
+	if oldYM != "" && oldYM != ym {
+		_ = s.SyncVisitMonthJSON(oldYM)
+	}
+	return nil
 }
 
 func (s *Store) DeleteVisit(id int64) error {
+	oldYM := s.getVisitYearMonth(id)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -710,7 +738,13 @@ func (s *Store) DeleteVisit(id int64) error {
 	if _, err = tx.Exec("DELETE FROM visits WHERE id = ?", id); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	if oldYM != "" {
+		_ = s.SyncVisitMonthJSON(oldYM)
+	}
+	return nil
 }
 
 func (s *Store) ListVisits(query, fromDate, toDate string, page, pageSize int) (VisitsPage, error) {
@@ -808,6 +842,7 @@ func (s *Store) ImportDrugsBatch(importDate, rawText string) (int, error) {
 	if err = tx.Commit(); err != nil {
 		return 0, err
 	}
+	_ = s.SyncImportMonthJSON(ym)
 	return len(items), nil
 }
 
@@ -838,8 +873,14 @@ func (s *Store) ListRecentImports(limit int) ([]RecentImport, error) {
 }
 
 func (s *Store) DeleteDrugImport(id int64) error {
-	_, err := s.db.Exec("DELETE FROM drug_imports WHERE id = ?", id)
-	return err
+	oldYM := s.getImportYearMonth(id)
+	if _, err := s.db.Exec("DELETE FROM drug_imports WHERE id = ?", id); err != nil {
+		return err
+	}
+	if oldYM != "" {
+		_ = s.SyncImportMonthJSON(oldYM)
+	}
+	return nil
 }
 
 func (s *Store) DrugExportTotals(startDate, endDate string) ([]DrugTotal, error) {
@@ -1084,6 +1125,7 @@ func (s *Store) ImportVisitsCSV(csvText string) (imported int, skipped int, err 
 	if err = tx.Commit(); err != nil {
 		return 0, 0, err
 	}
+	_, _ = s.SyncAllJSON()
 	return imported, skipped, nil
 }
 
@@ -1103,8 +1145,10 @@ func (s *Store) BackupDatabase() (string, error) {
 
 func (s *Store) SystemInfo() (SystemInfo, error) {
 	info := SystemInfo{
-		Engine: "Go + Pure-Go SQLite (Phương án A)",
-		DBPath: s.dbPath,
+		Engine:        "Go + Pure-Go SQLite (Phương án A)",
+		DBPath:        s.dbPath,
+		JSONDir:       s.JSONBaseDir(),
+		JSONFileCount: s.CountJSONPartitionFiles(),
 	}
 	_ = s.db.QueryRow("SELECT COUNT(*) FROM patients").Scan(&info.PatientCount)
 	_ = s.db.QueryRow("SELECT COUNT(*) FROM visits").Scan(&info.VisitCount)
