@@ -1,0 +1,458 @@
+package main
+
+import (
+	"embed"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"time"
+)
+
+//go:embed web/*
+var embeddedWeb embed.FS
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, err error) {
+	writeJSON(w, status, map[string]string{"error": err.Error()})
+}
+
+func openBrowserWindow(url string) {
+	if runtime.GOOS == "windows" {
+		// Prefer Edge/Chrome in clean --app mode (looks like a native desktop window!)
+		candidates := []string{
+			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Microsoft", "Edge", "Application", "msedge.exe"),
+			filepath.Join(os.Getenv("ProgramFiles"), "Microsoft", "Edge", "Application", "msedge.exe"),
+			filepath.Join(os.Getenv("ProgramFiles"), "Google", "Chrome", "Application", "chrome.exe"),
+			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Google", "Chrome", "Application", "chrome.exe"),
+		}
+		for _, bin := range candidates {
+			if _, err := os.Stat(bin); err == nil {
+				cmd := exec.Command(bin, "--app="+url)
+				if startErr := cmd.Start(); startErr == nil {
+					return
+				}
+			}
+		}
+		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+		return
+	}
+	_ = exec.Command("xdg-open", url).Start()
+}
+
+func runSmokeTest(dbPath string) error {
+	store, err := OpenStore(dbPath)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	locs, err := store.ListLocations()
+	if err != nil || len(locs) != 104 {
+		return fmt.Errorf("expected 104 locations, got %d (err=%v)", len(locs), err)
+	}
+	meds, err := store.ListMedicines()
+	if err != nil || len(meds) != 43 {
+		return fmt.Errorf("expected 43 medicines, got %d (err=%v)", len(meds), err)
+	}
+
+	visitID, err := store.CreateVisit(VisitInput{
+		VisitDate: "2026-04-15",
+		Phone:     "0901234567",
+		FullName:  "Nguyễn Văn Kiểm Thử",
+		BirthYear: 1990,
+		Address:   "phường Trảng Dài",
+		Symptoms:  "Ho nhẹ",
+		DrugsText: "Cefalexin (viên) x 15\nNolvadex 20 mg  (viên) x 10",
+		Protocol:  "Uống 5 ngày",
+	})
+	if err != nil {
+		return fmt.Errorf("create visit: %w", err)
+	}
+
+	inserted, err := store.ImportDrugsBatch("2026-04-01", "Cefalexin (viên) x 100\nNolvadex 20 mg (viên) x 50")
+	if err != nil || inserted != 2 {
+		return fmt.Errorf("import drugs: inserted=%d err=%v", inserted, err)
+	}
+
+	monthReport, err := store.DrugPeriodReport("month", "2026-04")
+	if err != nil || len(monthReport) != 2 {
+		return fmt.Errorf("month report: len=%d err=%v", len(monthReport), err)
+	}
+	yearReport, err := store.DrugPeriodReport("year", "2026")
+	if err != nil || len(yearReport) != 2 {
+		return fmt.Errorf("year report: len=%d err=%v", len(yearReport), err)
+	}
+	rem, err := store.DrugRemainder("2026-04-01", "2026-04-30")
+	if err != nil || len(rem) != 2 {
+		return fmt.Errorf("remainder: len=%d err=%v", len(rem), err)
+	}
+	for _, r := range rem {
+		if r.MedicineName == "Cefalexin (viên)" && r.Remainder != 85 {
+			return fmt.Errorf("expected Cefalexin remainder 85, got %d", r.Remainder)
+		}
+		if r.MedicineName == "Nolvadex 20 mg (viên)" && r.Remainder != 40 {
+			return fmt.Errorf("expected Nolvadex remainder 40, got %d", r.Remainder)
+		}
+	}
+
+	page, err := store.ListVisits("kiem thu", "", "", 1, 50)
+	if err != nil || page.Total != 1 {
+		return fmt.Errorf("search Vietnamese without accents failed: total=%d err=%v", page.Total, err)
+	}
+
+	if err := store.DeleteVisit(visitID); err != nil {
+		return fmt.Errorf("delete visit: %w", err)
+	}
+	backupPath, err := store.BackupDatabase()
+	if err != nil {
+		return fmt.Errorf("backup failed: %w", err)
+	}
+
+	fmt.Printf("SMOKE_TEST_OK locations=%d medicines=%d backup=%s\n", len(locs), len(meds), backupPath)
+	return nil
+}
+
+func main() {
+	lanMode := flag.Bool("lan", false, "Listen on 0.0.0.0 so other clinic PCs on LAN can connect")
+	port := flag.Int("port", 18420, "Preferred HTTP port")
+	noBrowser := flag.Bool("no-browser", false, "Do not auto-open browser window")
+	dbPathFlag := flag.String("db", "", "Optional custom SQLite database path")
+	smokeTest := flag.Bool("smoke-test", false, "Run automated verification on a fresh DB and exit")
+	flag.Parse()
+
+	if *smokeTest {
+		if err := runSmokeTest(*dbPathFlag); err != nil {
+			log.Fatalf("SMOKE TEST FAILED: %v", err)
+		}
+		return
+	}
+
+	store, err := OpenStore(*dbPathFlag)
+	if err != nil {
+		log.Fatalf("Không thể mở SQLite DB: %v", err)
+	}
+	defer store.Close()
+
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/api/list_locations", func(w http.ResponseWriter, r *http.Request) {
+		res, err := store.ListLocations()
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/list_medicines", func(w http.ResponseWriter, r *http.Request) {
+		res, err := store.ListMedicines()
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/add_medicine", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		id, err := store.AddMedicine(req.Name)
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"id": id})
+	})
+
+	mux.HandleFunc("/api/rename_medicine", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID   int64  `json:"id"`
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		if err := store.RenameMedicine(req.ID, req.Name); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("/api/search_patients", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		res, err := store.SearchPatients(req.Query)
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/create_visit", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input VisitInput `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		id, err := store.CreateVisit(req.Input)
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"id": id})
+	})
+
+	mux.HandleFunc("/api/update_visit", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID    int64      `json:"id"`
+			Input VisitInput `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		if err := store.UpdateVisit(req.ID, req.Input); err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("/api/delete_visit", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID int64 `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		if err := store.DeleteVisit(req.ID); err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("/api/list_visits", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query    string `json:"query"`
+			FromDate string `json:"from_date"`
+			ToDate   string `json:"to_date"`
+			Page     int    `json:"page"`
+			PageSize int    `json:"page_size"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		res, err := store.ListVisits(req.Query, req.FromDate, req.ToDate, req.Page, req.PageSize)
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/import_drugs_batch", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ImportDate string `json:"import_date"`
+			RawText    string `json:"raw_text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		count, err := store.ImportDrugsBatch(req.ImportDate, req.RawText)
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, 200, map[string]int{"inserted": count})
+	})
+
+	mux.HandleFunc("/api/list_recent_imports", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Limit int `json:"limit"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		res, err := store.ListRecentImports(req.Limit)
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/delete_drug_import", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID int64 `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		if err := store.DeleteDrugImport(req.ID); err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("/api/drug_export_totals", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			StartDate string `json:"start_date"`
+			EndDate   string `json:"end_date"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		res, err := store.DrugExportTotals(req.StartDate, req.EndDate)
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/drug_import_totals", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			StartDate string `json:"start_date"`
+			EndDate   string `json:"end_date"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		res, err := store.DrugImportTotals(req.StartDate, req.EndDate)
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/drug_remainder", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			StartDate string `json:"start_date"`
+			EndDate   string `json:"end_date"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		res, err := store.DrugRemainder(req.StartDate, req.EndDate)
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/drug_period_report", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Mode   string `json:"mode"`
+			Period string `json:"period"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		res, err := store.DrugPeriodReport(req.Mode, req.Period)
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/rebuild_monthly_stats", func(w http.ResponseWriter, r *http.Request) {
+		if err := store.RebuildMonthlyStats(); err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("/api/import_visits_csv", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			CSVText string `json:"csv_text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		imported, skipped, err := store.ImportVisitsCSV(req.CSVText)
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, 200, map[string]int{"imported": imported, "skipped": skipped})
+	})
+
+	mux.HandleFunc("/api/backup_database", func(w http.ResponseWriter, r *http.Request) {
+		path, err := store.BackupDatabase()
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]string{"backup_path": path})
+	})
+
+	mux.HandleFunc("/api/system_info", func(w http.ResponseWriter, r *http.Request) {
+		info, err := store.SystemInfo()
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, info)
+	})
+
+	webFS, err := fs.Sub(embeddedWeb, "web")
+	if err != nil {
+		log.Fatal(err)
+	}
+	mux.Handle("/", http.FileServer(http.FS(webFS)))
+
+	host := "127.0.0.1"
+	if *lanMode {
+		host = "0.0.0.0"
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", host, *port))
+	if err != nil {
+		ln, err = net.Listen("tcp", fmt.Sprintf("%s:0", host))
+		if err != nil {
+			log.Fatalf("Không thể mở cổng mạng cục bộ: %v", err)
+		}
+	}
+
+	actualPort := ln.Addr().(*net.TCPAddr).Port
+	url := fmt.Sprintf("http://127.0.0.1:%d", actualPort)
+	log.Printf("===================================================")
+	log.Printf(" Quan Ly Benh Nhan & Thuoc (OFFLINE - Go + SQLite)")
+	log.Printf(" Database : %s", store.dbPath)
+	log.Printf(" Dia chi  : %s", url)
+	log.Printf(" (Giu cua so nay mo trong khi su dung phan mem)")
+	log.Printf("===================================================")
+
+	if !*noBrowser {
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			openBrowserWindow(url)
+		}()
+	}
+
+	if err := http.Serve(ln, mux); err != nil {
+		log.Fatal(err)
+	}
+}
