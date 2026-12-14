@@ -169,12 +169,69 @@ func main() {
 	smokeTest := flag.Bool("smoke-test", false, "Run automated verification on a fresh DB and exit")
 	importJSONFlag := flag.String("import-json", "", "Import flat JSON visits file into SQLite + monthly JSON partitions and exit")
 	importDrugImportsJSONFlag := flag.String("import-drug-imports-json", "", "Optional drug imports JSON file to import alongside --import-json")
+	importCSVFlag := flag.String("import-csv", "", "Import 8-column CSV visits file into SQLite + monthly JSON partitions and exit")
+	encryptOutFlag := flag.String("encrypt-out", "", "Encrypt SQLite DB into AES-256-GCM CLNCENC1 bundle and exit")
+	testDecryptFlag := flag.String("test-decrypt", "", "Decrypt an AES-256-GCM CLNCENC1 bundle into --db and verify")
+	passwordFlag := flag.String("password", "", "Passphrase for --encrypt-out or --test-decrypt")
 	flag.Parse()
 
 	if *smokeTest {
 		if err := runSmokeTest(*dbPathFlag); err != nil {
 			log.Fatalf("SMOKE TEST FAILED: %v", err)
 		}
+		return
+	}
+
+	if *importCSVFlag != "" {
+		store, err := OpenStore(*dbPathFlag)
+		if err != nil {
+			log.Fatalf("OpenStore failed: %v", err)
+		}
+		defer store.Close()
+		rawCSV, err := os.ReadFile(*importCSVFlag)
+		if err != nil {
+			log.Fatalf("Read CSV failed: %v", err)
+		}
+		imp, skip, err := store.ImportVisitsCSV(string(rawCSV))
+		if err != nil {
+			log.Fatalf("ImportVisitsCSV failed: %v", err)
+		}
+		_, _ = store.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+		_, _ = store.db.Exec("VACUUM;")
+		_, _ = store.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+		info, _ := store.SystemInfo()
+		fmt.Printf("CSV_IMPORT_OK imported=%d skipped=%d total_visits=%d total_patients=%d total_prescriptions=%d json_files=%d db=%s\n",
+			imp, skip, info.VisitCount, info.PatientCount, info.PrescriptionCount, info.JSONFileCount, info.DBPath)
+		return
+	}
+
+	if *encryptOutFlag != "" {
+		store, err := OpenStore(*dbPathFlag)
+		if err != nil {
+			log.Fatalf("OpenStore failed: %v", err)
+		}
+		defer store.Close()
+		out, err := store.ExportEncryptedBundle(*passwordFlag, *encryptOutFlag)
+		if err != nil {
+			log.Fatalf("ExportEncryptedBundle failed: %v", err)
+		}
+		st, _ := os.Stat(out)
+		fmt.Printf("ENCRYPT_OK path=%s size_bytes=%d\n", out, st.Size())
+		return
+	}
+
+	if *testDecryptFlag != "" {
+		store, err := OpenStore(*dbPathFlag)
+		if err != nil {
+			log.Fatalf("OpenStore failed: %v", err)
+		}
+		defer store.Close()
+		info, err := store.UnlockEncryptedBundle(*passwordFlag, *testDecryptFlag)
+		if err != nil {
+			log.Fatalf("UnlockEncryptedBundle failed: %v", err)
+		}
+		fmt.Printf("DECRYPT_OK visits=%d patients=%d prescriptions=%d json_files=%d\n",
+			info.VisitCount, info.PatientCount, info.PrescriptionCount, info.JSONFileCount)
 		return
 	}
 
@@ -479,6 +536,38 @@ func main() {
 			return
 		}
 		writeJSON(w, 200, map[string]int{"files_written": count})
+	})
+
+	mux.HandleFunc("/api/export_encrypted_bundle", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Password string `json:"password"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		path, err := store.ExportEncryptedBundle(req.Password, "")
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, 200, map[string]string{"enc_path": path})
+	})
+
+	mux.HandleFunc("/api/unlock_encrypted_bundle", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Password string `json:"password"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		info, err := store.UnlockEncryptedBundle(req.Password, "")
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, 200, info)
 	})
 
 	mux.HandleFunc("/api/system_info", func(w http.ResponseWriter, r *http.Request) {

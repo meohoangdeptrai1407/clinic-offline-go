@@ -97,14 +97,15 @@ type DrugBalance struct {
 }
 
 type SystemInfo struct {
-	Engine            string `json:"engine"`
-	DBPath            string `json:"db_path"`
-	JSONDir           string `json:"json_dir"`
-	JSONFileCount     int    `json:"json_file_count"`
-	PatientCount      int64  `json:"patient_count"`
-	VisitCount        int64  `json:"visit_count"`
-	PrescriptionCount int64  `json:"prescription_count"`
-	LocationCount     int64  `json:"location_count"`
+	Engine             string `json:"engine"`
+	DBPath             string `json:"db_path"`
+	JSONDir            string `json:"json_dir"`
+	JSONFileCount      int    `json:"json_file_count"`
+	HasEncryptedBundle bool   `json:"has_encrypted_bundle"`
+	PatientCount       int64  `json:"patient_count"`
+	VisitCount         int64  `json:"visit_count"`
+	PrescriptionCount  int64  `json:"prescription_count"`
+	LocationCount      int64  `json:"location_count"`
 }
 
 var multiSpaceRe = regexp.MustCompile(`\s+`)
@@ -1145,10 +1146,11 @@ func (s *Store) BackupDatabase() (string, error) {
 
 func (s *Store) SystemInfo() (SystemInfo, error) {
 	info := SystemInfo{
-		Engine:        "Go + Pure-Go SQLite (Phương án A)",
-		DBPath:        s.dbPath,
-		JSONDir:       s.JSONBaseDir(),
-		JSONFileCount: s.CountJSONPartitionFiles(),
+		Engine:             "Go + Pure-Go SQLite (Phương án A)",
+		DBPath:             s.dbPath,
+		JSONDir:            s.JSONBaseDir(),
+		JSONFileCount:      s.CountJSONPartitionFiles(),
+		HasEncryptedBundle: s.HasEncryptedBundle(),
 	}
 	_ = s.db.QueryRow("SELECT COUNT(*) FROM patients").Scan(&info.PatientCount)
 	_ = s.db.QueryRow("SELECT COUNT(*) FROM visits").Scan(&info.VisitCount)
