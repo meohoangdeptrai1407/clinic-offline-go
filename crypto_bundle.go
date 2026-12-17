@@ -218,6 +218,7 @@ func (s *Store) UnlockEncryptedBundle(password string, customIn string) (SystemI
 		}
 	}
 	s.db = newDB
+	_ = s.migrateAndSeed()
 	_, _ = s.SyncAllJSON()
 	return s.SystemInfo()
 }

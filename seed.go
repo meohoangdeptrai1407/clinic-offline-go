@@ -162,3 +162,125 @@ var defaultMedicines = []string{
 	"Berocca (viên sủi)",
 	"UpSac (viên sủi)",
 }
+
+type ComboItem struct {
+	MedicineName string `json:"medicine_name"`
+	Quantity     int64  `json:"quantity"`
+}
+
+type SeedCombo struct {
+	Name      string
+	SortOrder int
+	Items     []ComboItem
+}
+
+// Top 13 real-world combos mined from 3,546 clinic visits (covering ~84% of all prescriptions)
+var defaultDrugCombos = []SeedCombo{
+	{
+		Name:      "Cefa 15 + Melo 10 + Pred 10",
+		SortOrder: 1,
+		Items: []ComboItem{
+			{"Cefalexin (viên)", 15},
+			{"Meloxicam (viên)", 10},
+			{"Prednisolon (viên)", 10},
+		},
+	},
+	{
+		Name:      "Levo 50 (30) + Methi (30)",
+		SortOrder: 2,
+		Items: []ComboItem{
+			{"Levothyro 50 mg (viên)", 30},
+			{"Methionin (viên)", 30},
+		},
+	},
+	{
+		Name:      "Levo 100 (60) + Methi (60)",
+		SortOrder: 3,
+		Items: []ComboItem{
+			{"Levothyro 100 mg (viên)", 60},
+			{"Methionin (viên)", 60},
+		},
+	},
+	{
+		Name:      "Levo 100 (90) + Methi (90)",
+		SortOrder: 4,
+		Items: []ComboItem{
+			{"Levothyro 100 mg (viên)", 90},
+			{"Methionin (viên)", 90},
+		},
+	},
+	{
+		Name:      "Nolvadex 10 (30) + Methi (30)",
+		SortOrder: 5,
+		Items: []ComboItem{
+			{"Nolvadex 10 mg (viên)", 30},
+			{"Methionin (viên)", 30},
+		},
+	},
+	{
+		Name:      "Levo 100 (30) + Methi (30)",
+		SortOrder: 6,
+		Items: []ComboItem{
+			{"Levothyro 100 mg (viên)", 30},
+			{"Methionin (viên)", 30},
+		},
+	},
+	{
+		Name:      "Levo 50 (60) + Methi (60)",
+		SortOrder: 7,
+		Items: []ComboItem{
+			{"Levothyro 50 mg (viên)", 60},
+			{"Methionin (viên)", 60},
+		},
+	},
+	{
+		Name:      "Nolvadex 20 (90) + Methi (90)",
+		SortOrder: 8,
+		Items: []ComboItem{
+			{"Nolvadex 20 mg (viên)", 90},
+			{"Methionin (viên)", 90},
+		},
+	},
+	{
+		Name:      "Nolvadex 20 (30) + Methi (30)",
+		SortOrder: 9,
+		Items: []ComboItem{
+			{"Nolvadex 20 mg (viên)", 30},
+			{"Methionin (viên)", 30},
+		},
+	},
+	{
+		Name:      "Thyrozol 10 (60) + Methi (30)",
+		SortOrder: 10,
+		Items: []ComboItem{
+			{"Thyrozol 10 mg (viên)", 60},
+			{"Methionin (viên)", 30},
+		},
+	},
+	{
+		Name:      "Cefa 15 + Melo 10 + Pred 10 + Effralgan 6",
+		SortOrder: 11,
+		Items: []ComboItem{
+			{"Cefalexin (viên)", 15},
+			{"Meloxicam (viên)", 10},
+			{"Prednisolon (viên)", 10},
+			{"Effralgan (viên sủi)", 6},
+		},
+	},
+	{
+		Name:      "Melo 10 + Pred 10",
+		SortOrder: 12,
+		Items: []ComboItem{
+			{"Meloxicam (viên)", 10},
+			{"Prednisolon (viên)", 10},
+		},
+	},
+	{
+		Name:      "Men 1 + Tảo 1",
+		SortOrder: 13,
+		Items: []ComboItem{
+			{"Men", 1},
+			{"Tảo", 1},
+		},
+	},
+}

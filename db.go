@@ -3,11 +3,13 @@ package main
 import (
 	"database/sql"
 	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -39,11 +41,30 @@ type Medicine struct {
 }
 
 type Patient struct {
-	ID        int64  `json:"id"`
-	FullName  string `json:"full_name"`
-	Phone     string `json:"phone"`
-	BirthYear int    `json:"birth_year"`
-	Address   string `json:"address"`
+	ID            int64  `json:"id"`
+	FullName      string `json:"full_name"`
+	Phone         string `json:"phone"`
+	BirthYear     int    `json:"birth_year"`
+	Address       string `json:"address"`
+	VisitCount    int64  `json:"visit_count"`
+	LastVisitDate string `json:"last_visit_date"`
+	LastSymptoms  string `json:"last_symptoms"`
+	LastDrugsText string `json:"last_drugs_text"`
+	LastProtocol  string `json:"last_protocol"`
+}
+
+type DrugCombo struct {
+	ID        int64       `json:"id"`
+	Name      string      `json:"name"`
+	Items     []ComboItem `json:"items"`
+	SortOrder int         `json:"sort_order"`
+}
+
+type MinedCombo struct {
+	Label      string      `json:"label"`
+	Items      []ComboItem `json:"items"`
+	Count      int         `json:"count"`
+	Percentage float64     `json:"percentage"`
 }
 
 type VisitInput struct {
@@ -265,9 +286,68 @@ func (s *Store) migrateAndSeed() error {
 	if err := s.db.QueryRow("PRAGMA user_version;").Scan(&version); err != nil {
 		return err
 	}
-	if version >= 1 {
-		return nil
+	if version < 1 {
+		if err := s.migrateV1(); err != nil {
+			return err
+		}
+		version = 1
 	}
+	if version < 2 {
+		if err := s.migrateV2(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) migrateV2() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	_, err = tx.Exec(`
+		CREATE TABLE IF NOT EXISTS drug_combos (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL UNIQUE,
+			items_json TEXT NOT NULL,
+			sort_order INTEGER NOT NULL DEFAULT 100
+		);
+	`)
+	if err != nil {
+		return err
+	}
+
+	var existing int
+	_ = tx.QueryRow("SELECT COUNT(*) FROM drug_combos").Scan(&existing)
+	if existing == 0 {
+		stmt, pErr := tx.Prepare("INSERT OR IGNORE INTO drug_combos(name, items_json, sort_order) VALUES (?, ?, ?)")
+		if pErr != nil {
+			err = pErr
+			return err
+		}
+		for _, c := range defaultDrugCombos {
+			b, _ := json.Marshal(c.Items)
+			if _, err = stmt.Exec(c.Name, string(b), c.SortOrder); err != nil {
+				_ = stmt.Close()
+				return err
+			}
+		}
+		_ = stmt.Close()
+	}
+
+	if _, err = tx.Exec("PRAGMA user_version = 2;"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) migrateV1() error {
 
 	schema := `
 	CREATE TABLE IF NOT EXISTS locations (
@@ -547,10 +627,20 @@ func (s *Store) SearchPatients(query string) ([]Patient, error) {
 	qNorm := "%" + normalizeVi(query) + "%"
 	qRaw := "%" + strings.TrimSpace(query) + "%"
 	rows, err := s.db.Query(`
-		SELECT id, full_name, phone, birth_year, address
-		FROM patients
-		WHERE full_name_norm LIKE ? OR phone LIKE ?
-		ORDER BY id DESC
+		SELECT
+			p.id,
+			p.full_name,
+			p.phone,
+			p.birth_year,
+			p.address,
+			(SELECT COUNT(*) FROM visits v WHERE v.patient_id = p.id) AS visit_count,
+			COALESCE((SELECT v.visit_date FROM visits v WHERE v.patient_id = p.id ORDER BY v.visit_date DESC, v.id DESC LIMIT 1), '') AS last_date,
+			COALESCE((SELECT v.symptoms FROM visits v WHERE v.patient_id = p.id ORDER BY v.visit_date DESC, v.id DESC LIMIT 1), '') AS last_sym,
+			COALESCE((SELECT v.drugs_text FROM visits v WHERE v.patient_id = p.id ORDER BY v.visit_date DESC, v.id DESC LIMIT 1), '') AS last_drugs,
+			COALESCE((SELECT v.protocol FROM visits v WHERE v.patient_id = p.id ORDER BY v.visit_date DESC, v.id DESC LIMIT 1), '') AS last_proto
+		FROM patients p
+		WHERE p.full_name_norm LIKE ? OR p.phone LIKE ?
+		ORDER BY last_date DESC, p.id DESC
 		LIMIT 20
 	`, qNorm, qRaw)
 	if err != nil {
@@ -560,12 +650,160 @@ func (s *Store) SearchPatients(query string) ([]Patient, error) {
 	out := make([]Patient, 0)
 	for rows.Next() {
 		var p Patient
-		if err := rows.Scan(&p.ID, &p.FullName, &p.Phone, &p.BirthYear, &p.Address); err != nil {
+		if err := rows.Scan(
+			&p.ID, &p.FullName, &p.Phone, &p.BirthYear, &p.Address,
+			&p.VisitCount, &p.LastVisitDate, &p.LastSymptoms, &p.LastDrugsText, &p.LastProtocol,
+		); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) ListDrugCombos() ([]DrugCombo, error) {
+	rows, err := s.db.Query("SELECT id, name, items_json, sort_order FROM drug_combos ORDER BY sort_order ASC, id ASC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]DrugCombo, 0)
+	for rows.Next() {
+		var c DrugCombo
+		var raw string
+		if err := rows.Scan(&c.ID, &c.Name, &raw, &c.SortOrder); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(raw), &c.Items)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SaveDrugCombo(id int64, name string, items []ComboItem, sortOrder int) (int64, error) {
+	cleaned := cleanSpaces(name)
+	if cleaned == "" {
+		return 0, errors.New("tên combo không được để trống")
+	}
+	validItems := make([]ComboItem, 0, len(items))
+	for _, it := range items {
+		mn := cleanSpaces(it.MedicineName)
+		if mn != "" && it.Quantity > 0 {
+			validItems = append(validItems, ComboItem{MedicineName: mn, Quantity: it.Quantity})
+		}
+	}
+	if len(validItems) == 0 {
+		return 0, errors.New("combo phải có ít nhất 1 loại thuốc với số lượng > 0")
+	}
+	if sortOrder <= 0 {
+		sortOrder = 50
+	}
+	b, err := json.Marshal(validItems)
+	if err != nil {
+		return 0, err
+	}
+	if id > 0 {
+		_, err = s.db.Exec("UPDATE drug_combos SET name = ?, items_json = ?, sort_order = ? WHERE id = ?", cleaned, string(b), sortOrder, id)
+		return id, err
+	}
+	res, err := s.db.Exec("INSERT INTO drug_combos(name, items_json, sort_order) VALUES (?, ?, ?)", cleaned, string(b), sortOrder)
+	if err != nil {
+		return 0, fmt.Errorf("combo '%s' đã tồn tại hoặc lỗi dữ liệu", cleaned)
+	}
+	return res.LastInsertId()
+}
+
+func (s *Store) DeleteDrugCombo(id int64) error {
+	_, err := s.db.Exec("DELETE FROM drug_combos WHERE id = ?", id)
+	return err
+}
+
+func (s *Store) MineTopCombos(limit int) ([]MinedCombo, error) {
+	if limit <= 0 || limit > 40 {
+		limit = 20
+	}
+	rows, err := s.db.Query(`
+		SELECT p.visit_id, m.name, p.quantity
+		FROM prescription_items p
+		JOIN medicines m ON m.id = p.medicine_id
+		ORDER BY p.visit_id ASC, m.name ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	visitAgg := map[int64]map[string]int64{}
+	for rows.Next() {
+		var vid int64
+		var mname string
+		var qty int64
+		if err := rows.Scan(&vid, &mname, &qty); err != nil {
+			return nil, err
+		}
+		if visitAgg[vid] == nil {
+			visitAgg[vid] = map[string]int64{}
+		}
+		visitAgg[vid][mname] += qty
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	totalVisits := len(visitAgg)
+	if totalVisits == 0 {
+		return []MinedCombo{}, nil
+	}
+
+	type comboAcc struct {
+		items []ComboItem
+		count int
+	}
+	counts := map[string]*comboAcc{}
+	for _, mMap := range visitAgg {
+		names := make([]string, 0, len(mMap))
+		for n := range mMap {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		items := make([]ComboItem, 0, len(names))
+		parts := make([]string, 0, len(names))
+		for _, n := range names {
+			q := mMap[n]
+			items = append(items, ComboItem{MedicineName: n, Quantity: q})
+			parts = append(parts, fmt.Sprintf("%s x %d", n, q))
+		}
+		key := strings.Join(parts, " + ")
+		if acc, ok := counts[key]; ok {
+			acc.count++
+		} else {
+			counts[key] = &comboAcc{items: items, count: 1}
+		}
+	}
+
+	list := make([]MinedCombo, 0, len(counts))
+	for key, acc := range counts {
+		if acc.count < 2 {
+			continue
+		}
+		pct := float64(acc.count) * 100.0 / float64(totalVisits)
+		list = append(list, MinedCombo{
+			Label:      key,
+			Items:      acc.items,
+			Count:      acc.count,
+			Percentage: float64(int(pct*10+0.5)) / 10.0,
+		})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Count != list[j].Count {
+			return list[i].Count > list[j].Count
+		}
+		return list[i].Label < list[j].Label
+	})
+	if len(list) > limit {
+		list = list[:limit]
+	}
+	return list, nil
 }
 
 func (s *Store) CreateVisit(in VisitInput) (int64, error) {

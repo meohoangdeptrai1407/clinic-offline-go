@@ -1,29 +1,68 @@
 # Quản Lý Bệnh Nhân & Thuốc Offline — Phương Án A (Go + Pure-Go SQLite)
 
-Phần mềm quản lý phòng khám chạy **100% Offline**, đóng gói thành **1 file `.exe` duy nhất (~10.7 MB)** không cần cài thêm bất kỳ thư viện hay runtime nào (chạy mượt trên Windows 7/8/10/11, kể cả máy cấu hình cũ RAM 4GB).
+Phần mềm quản lý phòng khám chạy **100% Offline**, đóng gói thành **1 file `.exe` duy nhất (~11 MB)** không cần cài thêm bất kỳ thư viện hay runtime nào (chạy mượt trên Windows 7/8/10/11, kể cả máy cấu hình cũ RAM 4GB).
 
 ## Điểm nổi bật
-- **1 file `.exe` độc lập (`ClinicOffline-Go.exe`)**: Copy sang bất kỳ máy tính nào bấm đúp là chạy ngay, tự tạo file database mới (`data/clinic.db`) kèm sẵn:
+- **1 file `.exe` độc lập (`ClinicOffline-Go.exe`)**: Tự tạo/nâng cấp `data/clinic.db` (SQLite WAL mode) kèm sẵn:
   - **104 địa danh cũ trước 2025** (63 tỉnh thành cũ + 11 thành phố/huyện Đồng Nai + 30 phường cũ TP Biên Hòa).
-  - **43 danh mục thuốc chuẩn hóa** (đã sửa lỗi dư 2 dấu cách & trùng tên).
-- **Siêu nhanh & không đơ máy**: Phân trang 50 dòng/trang từ SQLite WAL mode, tìm kiếm tiếng Việt không dấu `< 5ms`.
-- **Báo cáo Tổng thuốc Tháng / Cả Năm `< 1ms`**: Dùng bảng tổng hợp tự động `monthly_drug_stats` (cập nhật bằng SQLite Triggers) kết hợp Covering Index cho truy vấn khoảng ngày & tính Phần dư tồn kho (`Nhập - Xuất`).
-- **Tích hợp sẵn Import CSV** từ Google Sheet cũ, **Quản lý danh mục thuốc**, **Chụp ảnh bảng PNG không cần mạng** và **Sao lưu Database 1 chạm (`VACUUM INTO`)**.
+  - **43 danh mục thuốc chuẩn hóa** + **13 Combo thuốc hay dùng nhất** (chiếm ~84% số đơn thực tế, có thể thêm/sửa/xóa trực tiếp).
+- **Chọn Combo thuốc 1 chạm & Quản lý Combo**: Bấm 1 nút điền sẵn cả cụm thuốc + số lượng (VD: `Cefa 15 + Melo 10 + Pred 10`, `Levo 100 (60) + Methi (60)`...), tùy chỉnh dễ dàng trong **Tab 4**.
+- **Ưu tiên `TK` thông minh cho bệnh nhân cũ**: Khi tìm & chọn bệnh nhân đã từng khám, hệ thống tự điền thông tin cũ và tự gợi ý **`TK` theo triệu chứng gần nhất** (tự ưu tiên `TK thay băng` nếu lần trước vừa mổ/tiểu phẫu) kèm nút 1 chạm **`TK thay băng`**, **`TK lấy thuốc`**, **`TK lấy KQ FNA/GPB`** và **`Dùng lại đơn thuốc lần trước`**.
+- **Lưu trữ 2 lớp + Mã hóa AES-256-GCM**: SQLite (`clinic.db`) + tự động phân mảnh JSON theo tháng/năm (`data/json/YYYY/YYYY-MM.json`) + mở khóa/xuất gói mã hóa `data/clinic_data.enc`.
+- **Báo cáo Tổng thuốc Tháng / Cả Năm `< 1ms`**: Dùng bảng tổng hợp tự động `monthly_drug_stats` kết hợp Covering Index cho truy vấn khoảng ngày & tính Phần dư tồn kho (`Nhập - Xuất`).
 
-## Tải file chạy ngay (`.exe`)
-Xem mục **Releases** bên phải (hoặc tải trực tiếp file `ClinicOffline-Go.exe` trong bản phát hành mới nhất), lưu vào một thư mục riêng (ví dụ `D:\PhongKham\`) rồi bấm đúp để chạy.
+## Tải file chạy ngay (`.exe` / `.zip`)
+Vào mục **Releases** -> chọn bản mới nhất (`v1.4.0`):
+- Tải **`ClinicOffline-Go-v1.4.0-ReadyToUse.zip`** (có sẵn `.exe` + dữ liệu mã hóa AES-256 `data/clinic_data.enc`, giải nén và nhập mật khẩu phòng khám 1 lần đầu là dùng ngay).
+- Hoặc tải riêng **`ClinicOffline-Go.exe`** nếu muốn chạy với database trắng mới.
 
-> Xem hướng dẫn sử dụng chi tiết, dễ hiểu tại [HUONG_DAN_SU_DUNG.md](HUONG_DAN_SU_DUNG.md).
+> Xem hướng dẫn sử dụng chi tiết tại [HUONG_DAN_SU_DUNG.md](HUONG_DAN_SU_DUNG.md).
 
-## Tự biên dịch từ mã nguồn (Dành cho lập trình viên)
+---
+
+## Lịch sử thay đổi (Changelog)
+
+### `17/12/2026` — `v1.4.0` (Tối ưu thao tác nhập liệu: Combo thuốc & Tự gợi ý TK)
+- **Combo thuốc 1 chạm (`drug_combos`, tự động nâng cấp DB `user_version = 2`):**
+  - Thống kê trực tiếp từ **3.546 lượt khám thực tế** (1.410 đơn có thuốc) và tích hợp sẵn **13 combo hay dùng nhất** (phủ ~84% tổng số đơn):
+    1. `Cefa 15 + Melo 10 + Pred 10` *(582 lần — 41.3%)*
+    2. `Levo 50 (30) + Methi (30)` *(90 lần — 6.4%)*
+    3. `Levo 100 (60) + Methi (60)` *(86 lần — 6.1%)*
+    4. `Levo 100 (90) + Methi (90)` *(85 lần — 6.0%)*
+    5. `Nolvadex 10 (30) + Methi (30)` *(73 lần — 5.2%)*
+    6. `Levo 100 (30) + Methi (30)` *(40 lần — 2.8%)*
+    7. `Levo 50 (60) + Methi (60)` *(33 lần — 2.3%)*
+    8. `Nolvadex 20 (90) + Methi (90)` *(20 lần — 1.4%)*
+    9. `Nolvadex 20 (30) + Methi (30)` *(7 lần — 0.5%)*
+    10. `Thyrozol 10 (60) + Methi (30)` *(19 lần cả cụm Thyrozol 10 — 1.3%)*
+    11. `Cefa 15 + Melo 10 + Pred 10 + Effralgan 6` *(11 lần — 0.8%)*
+    12. `Melo 10 + Pred 10` *(13 lần — 0.9%)*
+    13. `Men 1 + Tảo 1` *(27 lần — 1.9%)*
+  - Hiển thị thanh nút chọn Combo 1 chạm ở cả **Form Nhập mới** (có tùy chọn **Cộng thêm**) và **Hộp Sửa**.
+  - Thêm mục **Quản lý Combo thuốc hay dùng** trong **Tab 4**: cho phép thêm mới, chỉnh sửa tên/thuốc/số lượng, sắp xếp thứ tự, xóa combo và bấm **Thống kê combo từ dữ liệu khám thực tế** để tự phát hiện combo mới.
+- **Ưu tiên `TK` thông minh cho bệnh nhân cũ:**
+  - Nâng cấp API tìm bệnh nhân (`search_patients`) trả kèm số lần khám, ngày khám gần nhất, triệu chứng gần nhất và đơn thuốc gần nhất.
+  - Khi chọn bệnh nhân cũ: tự động ưu tiên điền **`TK` theo triệu chứng gần nhất** (tự gợi ý **`TK thay băng`** nếu lần trước có mổ/tiểu phẫu) và hiện dải nút chọn nhanh (`TK [gần nhất]`, `TK thay băng`, `TK lấy thuốc`, `TK lấy KQ FNA`, `TK lấy KQ GPB`, **`Dùng lại đơn thuốc lần trước`**).
+
+### `14/12/2026` — `v1.3.0` (Mã hóa dữ liệu AES-256-GCM & Mở khóa 1 lần)
+- Bổ sung chuẩn mã hóa **AES-256-GCM + PBKDF2-HMAC-SHA256 + Gzip (`CLNCENC1`)** tương thích chéo giữa bản Go và Tauri v2.
+- Tự động hiện hộp thoại mở khóa khi có `data/clinic_data.enc` trên máy mới; bổ sung nút **Xuất file mã hóa (`.enc`)** và **Mở khóa dữ liệu (`.enc`)** trong Tab 4.
+- Gộp thêm 876 lượt khám sổ viết tay (`14/05/2026 – 16/11/2026`), nâng tổng dữ liệu lên **3.546 lượt khám**.
+
+### `03/12/2026` — `v1.2.0` (Giao diện chọn thuốc chuyên nghiệp & Tìm BN khi sửa)
+- Chuyển ô nhập thuốc từ textarea tự do sang bảng chọn **Tên thuốc (`<select>`) + Số lượng (`<input type="number">`) + `+ Thêm thuốc`** đồng bộ ở Nhập mới, Sửa và Nhập kho.
+- Bổ sung tìm kiếm & tự điền bệnh nhân cũ ngay trong hộp **Chỉnh sửa thông tin khám bệnh**.
+
+### `02/12/2026` — `v1.0.0` & `v1.1.0` (Phát hành Offline SQLite & Phân mảnh JSON tháng/năm)
+- Ra mắt ứng dụng Offline Go + Pure-Go SQLite (`10.7 MB`), phân trang 50 dòng/trang, tìm kiếm tiếng Việt không dấu `< 5ms`, báo cáo tháng/năm `< 1ms` bằng `monthly_drug_stats`.
+- Bổ sung kiến trúc 2 lớp: tự động phân mảnh và đồng bộ `data/json/YYYY/YYYY-MM.json` theo tháng/năm + bộ tách nhiều thuốc trên cùng 1 dòng.
+
+---
+
+## Tự biên dịch từ mã nguồn
 ```powershell
 $env:CGO_ENABLED = "0"
 $env:GOOS = "windows"
 $env:GOARCH = "amd64"
 go build -ldflags="-s -w" -o ClinicOffline-Go.exe .
 ```
-
-### Tùy chọn chạy nâng cao
-- Chạy bình thường (tự mở giao diện Offline): `ClinicOffline-Go.exe`
-- Chia sẻ cho máy khác trong cùng mạng LAN phòng khám: `ClinicOffline-Go.exe --lan --port 18420`
-- Chạy kiểm thử tự động trên DB mới: `ClinicOffline-Go.exe --smoke-test --db test.db`

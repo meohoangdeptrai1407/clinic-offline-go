@@ -318,6 +318,62 @@ func main() {
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
 
+	mux.HandleFunc("/api/list_drug_combos", func(w http.ResponseWriter, r *http.Request) {
+		res, err := store.ListDrugCombos()
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/save_drug_combo", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID        int64       `json:"id"`
+			Name      string      `json:"name"`
+			Items     []ComboItem `json:"items"`
+			SortOrder int         `json:"sort_order"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		id, err := store.SaveDrugCombo(req.ID, req.Name, req.Items, req.SortOrder)
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"id": id})
+	})
+
+	mux.HandleFunc("/api/delete_drug_combo", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID int64 `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		if err := store.DeleteDrugCombo(req.ID); err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("/api/mine_top_combos", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Limit int `json:"limit"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		res, err := store.MineTopCombos(req.Limit)
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+
 	mux.HandleFunc("/api/search_patients", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Query string `json:"query"`
