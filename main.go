@@ -374,6 +374,64 @@ func main() {
 		writeJSON(w, 200, res)
 	})
 
+	mux.HandleFunc("/api/list_symptom_keywords", func(w http.ResponseWriter, r *http.Request) {
+		res, err := store.ListSymptomKeywords()
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/save_symptom_keyword", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID        int64  `json:"id"`
+			Kind      string `json:"kind"`
+			Label     string `json:"label"`
+			Category  string `json:"category"`
+			SortOrder int    `json:"sort_order"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		id, err := store.SaveSymptomKeyword(req.ID, req.Kind, req.Label, req.Category, req.SortOrder)
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"id": id})
+	})
+
+	mux.HandleFunc("/api/delete_symptom_keyword", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID int64 `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		if err := store.DeleteSymptomKeyword(req.ID); err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("/api/mine_symptom_keywords", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			MinCount int `json:"min_count"`
+			Limit    int `json:"limit"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		res, err := store.MineSymptomKeywords(req.MinCount, req.Limit)
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+
 	mux.HandleFunc("/api/search_patients", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Query string `json:"query"`

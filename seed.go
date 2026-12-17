@@ -284,3 +284,64 @@ var defaultDrugCombos = []SeedCombo{
 		},
 	},
 }
+
+type SeedSymptomKeyword struct {
+	Kind      string
+	Label     string
+	Category  string
+	SortOrder int
+}
+
+var defaultSymptomKeywords = []SeedSymptomKeyword{
+	// 13 Phương pháp phổ biến nhất từ 3.546 lượt khám
+	{"method", "thay băng", "method", 1},
+	{"method", "lấy thuốc", "method", 2},
+	{"method", "mổ", "method", 3},
+	{"method", "cắt chỉ", "method", 4},
+	{"method", "FNA", "method", 5},
+	{"method", "lấy KQ FNA", "method", 6},
+	{"method", "gởi GPB", "method", 7},
+	{"method", "lấy KQ GPB", "method", 8},
+	{"method", "lấy KQ HMMD", "method", 9},
+	{"method", "hút dịch", "method", 10},
+	{"method", "sau mổ", "method", 11},
+	{"method", "siêu âm", "method", 12},
+	{"method", "tư vấn mổ BV", "method", 13},
+	// Nhóm K (Ung thư)
+	{"organ", "K vú", "k", 1},
+	{"organ", "K phổi", "k", 2},
+	{"organ", "K tuyến giáp", "k", 3},
+	{"organ", "K tử cung", "k", 4},
+	{"organ", "K trực tràng", "k", 5},
+	{"organ", "K đại tràng", "k", 6},
+	{"organ", "K buồng trứng", "k", 7},
+	{"organ", "K gan", "k", 8},
+	{"organ", "K dạ dày", "k", 9},
+	// Nhóm Tuyến giáp / Cổ / Hạch
+	{"organ", "tuyến giáp", "neck", 20},
+	{"organ", "bướu cổ", "neck", 21},
+	{"organ", "cường giáp", "neck", 22},
+	{"organ", "suy giáp", "neck", 23},
+	{"organ", "hạch cổ", "neck", 24},
+	{"organ", "u hạch nách", "neck", 25},
+	{"organ", "u cổ", "neck", 26},
+	{"organ", "sau gáy", "neck", 27},
+	{"organ", "tuyến mang tai", "neck", 28},
+	// Nhóm U / Bộ phận thường gặp
+	{"organ", "u vú", "organ", 40},
+	{"organ", "vú", "organ", 41},
+	{"organ", "u nách", "organ", 42},
+	{"organ", "u lưng", "organ", 43},
+	{"organ", "u tay", "organ", 44},
+	{"organ", "ngón tay", "organ", 45},
+	{"organ", "u chân", "organ", 46},
+	{"organ", "u mông", "organ", 47},
+	{"organ", "u mặt", "organ", 48},
+	{"organ", "u đầu", "organ", 49},
+	{"organ", "u môi bé", "organ", 50},
+	{"organ", "u đùi", "organ", 51},
+	{"organ", "ngực", "organ", 52},
+	{"organ", "lưỡi", "organ", 53},
+	{"organ", "rốn", "organ", 54},
+	{"organ", "nhọt", "organ", 55},
+}

@@ -68,6 +68,22 @@ type MinedCombo struct {
 	Percentage float64     `json:"percentage"`
 }
 
+type SymptomKeyword struct {
+	ID        int64  `json:"id"`
+	Kind      string `json:"kind"`
+	Label     string `json:"label"`
+	Category  string `json:"category"`
+	SortOrder int    `json:"sort_order"`
+	IsAuto    int    `json:"is_auto"`
+}
+
+type MinedSymptomKeyword struct {
+	Label      string `json:"label"`
+	Category   string `json:"category"`
+	Count      int    `json:"count"`
+	InKeywords bool   `json:"in_keywords"`
+}
+
 type VisitInput struct {
 	VisitDate string `json:"visit_date"`
 	Phone     string `json:"phone"`
@@ -297,8 +313,68 @@ func (s *Store) migrateAndSeed() error {
 		if err := s.migrateV2(); err != nil {
 			return err
 		}
+		version = 2
+	}
+	if version < 3 {
+		if err := s.migrateV3(); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func (s *Store) migrateV3() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	_, err = tx.Exec(`
+		CREATE TABLE IF NOT EXISTS symptom_keywords (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			kind TEXT NOT NULL,
+			label TEXT NOT NULL,
+			label_norm TEXT NOT NULL,
+			category TEXT NOT NULL DEFAULT 'organ',
+			sort_order INTEGER NOT NULL DEFAULT 100,
+			is_auto INTEGER NOT NULL DEFAULT 0,
+			is_hidden INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(kind, label_norm)
+		);
+	`)
+	if err != nil {
+		return err
+	}
+
+	var existing int
+	_ = tx.QueryRow("SELECT COUNT(*) FROM symptom_keywords").Scan(&existing)
+	if existing == 0 {
+		stmt, prepErr := tx.Prepare(`
+			INSERT OR IGNORE INTO symptom_keywords(kind, label, label_norm, category, sort_order, is_auto, is_hidden)
+			VALUES (?, ?, ?, ?, ?, 0, 0)
+		`)
+		if prepErr != nil {
+			err = prepErr
+			return err
+		}
+		for _, kw := range defaultSymptomKeywords {
+			if _, err = stmt.Exec(kw.Kind, kw.Label, normalizeVi(kw.Label), kw.Category, kw.SortOrder); err != nil {
+				stmt.Close()
+				return err
+			}
+		}
+		stmt.Close()
+	}
+
+	if _, err = tx.Exec("PRAGMA user_version = 3;"); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) migrateV2() error {
@@ -862,6 +938,7 @@ func (s *Store) CreateVisit(in VisitInput) (int64, error) {
 	}
 	ym := parseDateToISO(in.VisitDate)[:7]
 	_ = s.SyncVisitMonthJSON(ym)
+	s.AutoLearnSymptomKeywords(in.Symptoms)
 	return visitID, nil
 }
 
@@ -992,6 +1069,7 @@ func (s *Store) UpdateVisit(id int64, in VisitInput) error {
 	if oldYM != "" && oldYM != ym {
 		_ = s.SyncVisitMonthJSON(oldYM)
 	}
+	s.AutoLearnSymptomKeywords(in.Symptoms)
 	return nil
 }
 
@@ -1431,4 +1509,279 @@ func (s *Store) SystemInfo() (SystemInfo, error) {
 	_ = s.db.QueryRow("SELECT COUNT(*) FROM prescription_items").Scan(&info.PrescriptionCount)
 	_ = s.db.QueryRow("SELECT COUNT(*) FROM locations").Scan(&info.LocationCount)
 	return info, nil
+}
+
+var (
+	symLeadPrefixRe  = regexp.MustCompile(`(?i)^\s*(t\.?k\.?|tái\s*khám|tkhám|khám)\s*[-:.,]*\s*`)
+	symLeadMethodRe  = regexp.MustCompile(`(?i)^\s*(thay\s*băng|lấy\s*thuốc|sau\s*mổ|mổ|tiểu\s*phẫu|cắt\s*chỉ|rạch|hút\s*dịch|chọc\s*hút|lấy\s*kq(\s*(fna|gpb|hmmd))?|g[ởử]i\s*gpb|fna|siêu\s*âm|tư\s*vấn\s*mổ\s*bv)\s*[-:.,]*\s*`)
+	symTrailMethodRe = regexp.MustCompile(`(?i)\s*\+?\s*(g[ởử]i\s*gpb|lấy\s*kq(\s*(fna|gpb|hmmd))?|lấy\s*thuốc|xét\s*nghiệm\s*fna|fna|hút\s*dịch)\s*$`)
+	symInnerTkRe     = regexp.MustCompile(`(?i)\b(tk|t\.?k\.?|tkhám)\b`)
+	symSplitRe       = regexp.MustCompile(`[+,;]+`)
+)
+
+var ignoredSymptomNorms = map[string]bool{
+	"": true, "khong": true, "k": true, "tk": true, "kham": true, "tkham": true,
+	"thay bang": true, "lay thuoc": true, "mo": true, "sau mo": true, "cat chi": true,
+	"fna": true, "lay kq": true, "lay kq fna": true, "lay kq gpb": true,
+	"lay kq hmmd": true, "goi gpb": true, "gui gpb": true, "hut dich": true,
+	"sieu am": true, "va hmmd": true, "xem kq fna": true, "zalo": true,
+	"tu van mo bv": true, "da mo": true, "bv": true,
+}
+
+func extractSymptomOrganPhrases(raw string) []string {
+	s := cleanSpaces(raw)
+	if s == "" || normalizeVi(s) == "khong" {
+		return nil
+	}
+	s = symLeadPrefixRe.ReplaceAllString(s, "")
+	s = symLeadMethodRe.ReplaceAllString(s, "")
+	s = symTrailMethodRe.ReplaceAllString(s, "")
+	s = symInnerTkRe.ReplaceAllString(s, " ")
+	s = strings.ReplaceAll(s, "(", " ")
+	s = strings.ReplaceAll(s, ")", " ")
+
+	parts := symSplitRe.Split(s, -1)
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		c := strings.Trim(cleanSpaces(p), "-:.,;+ ")
+		c = symLeadMethodRe.ReplaceAllString(c, "")
+		c = strings.Trim(cleanSpaces(c), "-:.,;+ ")
+		norm := normalizeVi(c)
+		if len([]rune(c)) < 2 || len([]rune(c)) > 36 || ignoredSymptomNorms[norm] {
+			continue
+		}
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func inferOrganCategory(norm string) string {
+	if strings.HasPrefix(norm, "k ") {
+		return "k"
+	}
+	for _, kw := range []string{"giap", "buou co", "hach", "sau gay", "mang tai", "u co"} {
+		if strings.Contains(norm, kw) {
+			return "neck"
+		}
+	}
+	return "organ"
+}
+
+// AutoLearnSymptomKeywords checks phrases in newly saved symptoms; if a brand-new
+// organ/condition now appears in >= 2 visits and was never hidden by the user,
+// it is automatically added to symptom_keywords.
+func (s *Store) AutoLearnSymptomKeywords(symptoms string) {
+	phrases := extractSymptomOrganPhrases(symptoms)
+	if len(phrases) == 0 {
+		return
+	}
+	candidates := make(map[string]string)
+	for _, p := range phrases {
+		norm := normalizeVi(p)
+		var exists int
+		_ = s.db.QueryRow("SELECT COUNT(*) FROM symptom_keywords WHERE kind = 'organ' AND label_norm = ?", norm).Scan(&exists)
+		if exists == 0 {
+			candidates[norm] = p
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+
+	rows, err := s.db.Query("SELECT symptoms FROM visits WHERE TRIM(COALESCE(symptoms, '')) != ''")
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	counts := make(map[string]int, len(candidates))
+	for rows.Next() {
+		var sym string
+		if err := rows.Scan(&sym); err != nil {
+			continue
+		}
+		for _, ph := range extractSymptomOrganPhrases(sym) {
+			n := normalizeVi(ph)
+			if _, ok := candidates[n]; ok {
+				counts[n]++
+			}
+		}
+	}
+	for norm, label := range candidates {
+		if counts[norm] >= 2 {
+			_, _ = s.db.Exec(`
+				INSERT OR IGNORE INTO symptom_keywords(kind, label, label_norm, category, sort_order, is_auto, is_hidden)
+				VALUES ('organ', ?, ?, ?, 200, 1, 0)
+			`, label, norm, inferOrganCategory(norm))
+		}
+	}
+}
+
+func (s *Store) ListSymptomKeywords() ([]SymptomKeyword, error) {
+	rows, err := s.db.Query(`
+		SELECT id, kind, label, category, sort_order, is_auto
+		FROM symptom_keywords
+		WHERE is_hidden = 0
+		ORDER BY kind ASC, sort_order ASC, id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]SymptomKeyword, 0)
+	for rows.Next() {
+		var kw SymptomKeyword
+		if err := rows.Scan(&kw.ID, &kw.Kind, &kw.Label, &kw.Category, &kw.SortOrder, &kw.IsAuto); err != nil {
+			return nil, err
+		}
+		out = append(out, kw)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SaveSymptomKeyword(id int64, kind, label, category string, sortOrder int) (int64, error) {
+	kind = strings.TrimSpace(strings.ToLower(kind))
+	if kind != "method" && kind != "organ" {
+		kind = "organ"
+	}
+	label = cleanSpaces(label)
+	if label == "" {
+		return 0, fmt.Errorf("Tên từ khóa không được để trống")
+	}
+	norm := normalizeVi(label)
+	category = strings.TrimSpace(strings.ToLower(category))
+	if kind == "method" {
+		category = "method"
+	} else if category != "k" && category != "neck" && category != "organ" {
+		category = inferOrganCategory(norm)
+	}
+	if sortOrder <= 0 {
+		sortOrder = 100
+	}
+
+	if id > 0 {
+		if _, err := s.db.Exec(`
+			UPDATE symptom_keywords
+			SET kind = ?, label = ?, label_norm = ?, category = ?, sort_order = ?, is_auto = 0, is_hidden = 0
+			WHERE id = ?
+		`, kind, label, norm, category, sortOrder, id); err != nil {
+			return 0, err
+		}
+		return id, nil
+	}
+
+	var existingID int64
+	err := s.db.QueryRow("SELECT id FROM symptom_keywords WHERE kind = ? AND label_norm = ?", kind, norm).Scan(&existingID)
+	if err == nil && existingID > 0 {
+		if _, err := s.db.Exec(`
+			UPDATE symptom_keywords
+			SET label = ?, category = ?, sort_order = ?, is_auto = 0, is_hidden = 0
+			WHERE id = ?
+		`, label, category, sortOrder, existingID); err != nil {
+			return 0, err
+		}
+		return existingID, nil
+	}
+
+	res, err := s.db.Exec(`
+		INSERT INTO symptom_keywords(kind, label, label_norm, category, sort_order, is_auto, is_hidden)
+		VALUES (?, ?, ?, ?, ?, 0, 0)
+	`, kind, label, norm, category, sortOrder)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *Store) DeleteSymptomKeyword(id int64) error {
+	// Mark is_hidden = 1 so auto-learn will never resurrect a user-deleted keyword
+	_, err := s.db.Exec("UPDATE symptom_keywords SET is_hidden = 1 WHERE id = ?", id)
+	return err
+}
+
+func (s *Store) MineSymptomKeywords(minCount, limit int) ([]MinedSymptomKeyword, error) {
+	if minCount <= 0 {
+		minCount = 2
+	}
+	if limit <= 0 {
+		limit = 40
+	}
+
+	activeSet := make(map[string]bool)
+	kRows, err := s.db.Query("SELECT label_norm FROM symptom_keywords WHERE kind = 'organ' AND is_hidden = 0")
+	if err == nil {
+		for kRows.Next() {
+			var n string
+			if err := kRows.Scan(&n); err == nil {
+				activeSet[n] = true
+			}
+		}
+		kRows.Close()
+	}
+
+	vRows, err := s.db.Query("SELECT symptoms FROM visits WHERE TRIM(COALESCE(symptoms, '')) != ''")
+	if err != nil {
+		return nil, err
+	}
+	defer vRows.Close()
+
+	type stat struct {
+		count    int
+		variants map[string]int
+	}
+	stats := make(map[string]*stat)
+	for vRows.Next() {
+		var sym string
+		if err := vRows.Scan(&sym); err != nil {
+			continue
+		}
+		for _, ph := range extractSymptomOrganPhrases(sym) {
+			n := normalizeVi(ph)
+			st, ok := stats[n]
+			if !ok {
+				st = &stat{variants: make(map[string]int)}
+				stats[n] = st
+			}
+			st.count++
+			st.variants[ph]++
+		}
+	}
+
+	out := make([]MinedSymptomKeyword, 0)
+	for norm, st := range stats {
+		if st.count < minCount {
+			continue
+		}
+		bestLabel := norm
+		bestCnt := -1
+		for v, vc := range st.variants {
+			if vc > bestCnt {
+				bestCnt = vc
+				bestLabel = v
+			}
+		}
+		out = append(out, MinedSymptomKeyword{
+			Label:      bestLabel,
+			Category:   inferOrganCategory(norm),
+			Count:      st.count,
+			InKeywords: activeSet[norm],
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].InKeywords != out[j].InKeywords {
+			return !out[i].InKeywords // Show brand-new unadded keywords first!
+		}
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Label < out[j].Label
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
