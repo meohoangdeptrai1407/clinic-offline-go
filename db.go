@@ -41,16 +41,17 @@ type Medicine struct {
 }
 
 type Patient struct {
-	ID            int64  `json:"id"`
-	FullName      string `json:"full_name"`
-	Phone         string `json:"phone"`
-	BirthYear     int    `json:"birth_year"`
-	Address       string `json:"address"`
-	VisitCount    int64  `json:"visit_count"`
-	LastVisitDate string `json:"last_visit_date"`
-	LastSymptoms  string `json:"last_symptoms"`
-	LastDrugsText string `json:"last_drugs_text"`
-	LastProtocol  string `json:"last_protocol"`
+	ID             int64    `json:"id"`
+	FullName       string   `json:"full_name"`
+	Phone          string   `json:"phone"`
+	BirthYear      int      `json:"birth_year"`
+	Address        string   `json:"address"`
+	VisitCount     int64    `json:"visit_count"`
+	LastVisitDate  string   `json:"last_visit_date"`
+	LastSymptoms   string   `json:"last_symptoms"`
+	LastDrugsText  string   `json:"last_drugs_text"`
+	LastProtocol   string   `json:"last_protocol"`
+	RecentSymptoms []string `json:"recent_symptoms"`
 }
 
 type DrugCombo struct {
@@ -658,7 +659,42 @@ func (s *Store) SearchPatients(query string) ([]Patient, error) {
 		}
 		out = append(out, p)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+
+	// Populate up to 6 recent distinct non-empty symptoms per matched patient (for smart TK & recent organ chips)
+	for i := range out {
+		sRows, sErr := s.db.Query(`
+			SELECT symptoms FROM visits
+			WHERE patient_id = ? AND TRIM(COALESCE(symptoms, '')) != '' AND LOWER(TRIM(symptoms)) != 'không'
+			ORDER BY visit_date DESC, id DESC
+			LIMIT 10
+		`, out[i].ID)
+		if sErr != nil {
+			continue
+		}
+		seen := make(map[string]bool)
+		rec := make([]string, 0, 6)
+		for sRows.Next() {
+			var sym string
+			if err := sRows.Scan(&sym); err == nil {
+				sym = strings.TrimSpace(sym)
+				key := normalizeVi(sym)
+				if sym != "" && key != "khong" && !seen[key] {
+					seen[key] = true
+					rec = append(rec, sym)
+					if len(rec) >= 6 {
+						break
+					}
+				}
+			}
+		}
+		sRows.Close()
+		out[i].RecentSymptoms = rec
+	}
+	return out, nil
 }
 
 func (s *Store) ListDrugCombos() ([]DrugCombo, error) {
